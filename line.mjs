@@ -32,7 +32,8 @@ const routes = {
   '7315': ['瑞峰', '嘉義方向'],
   '7315A': ['瑞峰', '嘉義方向']
 }
-const statuses = { 1: '尚未發車', 2: '暫停營運', 3: '末班車已過', 4: '今日未營運' }
+const meishanRoutes = ['7304', '7304A', '7304B', '7304C', '7323', '7323A', '7323B', '7323C']
+const meishanStops = ['梅山', '梅山站', '梅山公車站']
 let tokenPromise
 let tokenExpires = 0
 
@@ -65,7 +66,11 @@ function getTdxToken() {
 
 async function fetchStops(scope, token) {
   const endpoint = new URL(tdxBase + '/api/basic/v2/Bus/EstimatedTimeOfArrival/' + scope)
-  endpoint.searchParams.set('$filter', "contains(StopName/Zh_tw,'太平雲梯')")
+  const filters = ["contains(StopName/Zh_tw,'太平雲梯')"]
+  if (scope === 'InterCity') {
+    filters.push(...meishanStops.map(stop => "(Direction eq 1 and StopName/Zh_tw eq '" + stop + "')"))
+  }
+  endpoint.searchParams.set('$filter', filters.join(' or '))
   endpoint.searchParams.set('$format', 'JSON')
   const response = await fetch(endpoint, {
     headers: { authorization: 'Bearer ' + token },
@@ -78,22 +83,30 @@ async function fetchStops(scope, token) {
 }
 
 function formatArrival(row) {
-  if (statuses[row.StopStatus]) return statuses[row.StopStatus]
+  if (row.StopStatus === 1) return '尚未發車'
   if ((row.StopStatus == null || row.StopStatus === 0) &&
       Number.isFinite(row.EstimateTime) && row.EstimateTime >= 0) {
     return row.EstimateTime < 60 ? '即將到站' : '約 ' + Math.ceil(row.EstimateTime / 60) + ' 分鐘'
   }
-  return '暫無即時資料'
+  return null
 }
 
 function cardText(text, extra = {}) {
   return { type: 'text', text, wrap: true, ...extra }
 }
 
+function addDirection(contents, title, entries) {
+  contents.push({ type: 'separator', margin: 'lg' })
+  contents.push(cardText(title, { weight: 'bold', color: '#165B64' }))
+  if (!entries.length) {
+    contents.push(cardText('目前無可顯示班次', { size: 'sm', color: '#526066' }))
+  }
+  for (const entry of entries) contents.push(cardText(entry, { size: 'sm' }))
+}
+
 async function buildLiveCard() {
   const contents = [
-    cardText('太平雲梯站', { weight: 'bold', size: 'xl', color: '#165B64' }),
-    cardText('公車即時到站', { weight: 'bold' })
+    cardText('太平雲梯｜公車到站', { weight: 'bold', size: 'xl', color: '#165B64' })
   ]
   try {
     const token = await getTdxToken()
@@ -102,35 +115,59 @@ async function buildLiveCard() {
       fetchStops('City/ChiayiCounty', token)
     ])
     const latest = new Map()
+    const meishan = new Map()
     for (const result of results) {
       if (result.status === 'rejected') {
         console.warn(result.reason.message)
         continue
       }
       for (const row of result.value) {
-        const route = [row.SubRouteName?.Zh_tw, row.RouteName?.Zh_tw]
-          .map(name => name?.trim().toUpperCase())
-          .find(name => Object.hasOwn(routes, name))
+        const route = [row.SubRouteName?.Zh_tw, row.SubRouteID, row.SubRouteUID,
+          row.RouteName?.Zh_tw, row.RouteID]
+          .map(name => String(name ?? '').trim().toUpperCase().replace(/^THB/, ''))
+          .find(name => Object.hasOwn(routes, name) || meishanRoutes.includes(name))
         const direction = row.Direction
-        if (!route || ![0, 1].includes(direction) ||
-            !['太平雲梯', '太平雲梯站'].includes(row.StopName?.Zh_tw?.trim())) continue
-        const key = route + ':' + direction
+        const stop = row.StopName?.Zh_tw?.trim()
         const updated = Date.parse(row.SrcUpdateTime ?? row.UpdateTime) || 0
+        if (meishanRoutes.includes(route) && direction === 1 && meishanStops.includes(stop)) {
+          if (!meishan.has(route) || updated > meishan.get(route).updated) {
+            meishan.set(route, { row, updated })
+          }
+        }
+        if (!Object.hasOwn(routes, route) || ![0, 1].includes(direction) ||
+            !['太平雲梯', '太平雲梯站'].includes(stop)) continue
+        const key = route + ':' + direction
         if (!latest.has(key) || updated > latest.get(key).updated) {
           latest.set(key, { route, direction, updated, row })
         }
       }
     }
+    const uphill = []
+    const downhill = []
     for (const { route, direction, row } of [...latest.values()].sort(
       (left, right) => Object.keys(routes).indexOf(left.route) - Object.keys(routes).indexOf(right.route)
         || left.direction - right.direction
     )) {
-      contents.push(cardText(route + ' 往' + routes[route][direction] + '｜' + formatArrival(row), { size: 'sm' }))
+      const arrival = formatArrival(row)
+      if (!arrival) continue
+      const entries = direction === 0 ? uphill : downhill
+      entries.push(route + ' 往' + routes[route][direction] + '｜' + arrival)
+    }
+    addDirection(contents, '上山｜太平雲梯站', uphill)
+    addDirection(contents, '下山｜太平雲梯站', downhill)
+    const transfers = []
+    for (const route of meishanRoutes) {
+      const record = meishan.get(route)
+      const arrival = record && formatArrival(record.row)
+      if (arrival) transfers.push(route + '｜' + arrival)
+    }
+    if (transfers.length) {
+      contents.push(cardText('下山轉乘｜梅山 → 嘉義', { weight: 'bold', margin: 'md' }))
+      for (const transfer of transfers) contents.push(cardText(transfer, { size: 'sm' }))
     }
     if (results.some(result => result.status === 'rejected') && latest.size) {
       contents.push(cardText('部分路線資料暫時無法取得。', { size: 'xs', color: '#526066' }))
     }
-    if (!latest.size) contents.push(cardText('暫無即時資料，請參考官網時刻表。', { size: 'sm' }))
   } catch (error) {
     console.warn(error.message)
     contents.push(cardText('即時資料暫時無法取得，請參考官網時刻表。', { size: 'sm' }))
